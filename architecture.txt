@@ -1,0 +1,116 @@
+# Architecture Created by Mehul on 28-04-2026
+
+# Bank Statement Webhook System — Architecture Notes
+
+## The Problem, Simply Put
+
+We receive massive webhook payloads from an unreliable banking API.
+The same payload can arrive multiple times. We need to process it once, accurately, 
+and not blow up the banking API's rate limit when we call back for extra data.
+
+---
+
+## Architecture Overview
+
+```
+Banking API
+    │
+    │  POST /webhooks/transactions
+    ▼
+Express Receiver  ──►  Redis Queue (BullMQ)
+    │                       │
+    │  202 Accepted          │  worker picks up job
+    ▼                       ▼
+Banking API          Worker Process
+                          │
+                     ┌────┴────────────────┐
+                     │                     │
+               Idempotency Check     Rate Limiter
+               (MySQL UNIQUE +       (token bucket,
+                batch status)         45 req/sec)
+                     │
+                     ▼
+                  MySQL DB
+              (transactions table
+               + running_balance)
+```
+
+**Components:**
+
+- **Express receiver** — accepts the webhook, does a signature check, and immediately 
+  queues the job. Returns 202 before doing any real work. This keeps the HTTP response 
+  fast so the banking API doesn't think we timed out and retry.
+
+- **Redis + BullMQ** — acts as the buffer between receiving and processing. 
+  Handles retries with exponential backoff automatically. If our DB goes down 
+  temporarily, jobs stay in the queue and replay when we recover.
+
+- **Worker** — processes batches asynchronously. Runs with concurrency=5 
+  (5 batches in parallel per process). Can be scaled horizontally by running 
+  more worker containers — BullMQ handles the coordination.
+
+- **MySQL** — relational DB for ledger data. UNIQUE constraint on `transaction_id` 
+  is the final safety net for deduplication. Window function calculates running balance 
+  in a single DB-side pass.
+
+---
+
+## Idempotency — Two Layers
+
+**Layer 1 — Batch level:**  
+`transaction_batches.batch_id` has a UNIQUE constraint. When a batch arrives, 
+we check if it's already `completed`. If yes, we skip the whole thing immediately.
+
+**Layer 2 — Transaction level:**  
+`transactions.transaction_id` also has a UNIQUE constraint. Even if batch-level 
+logic somehow fails, the DB will reject duplicate inserts silently via `ON CONFLICT IGNORE`.
+
+This means we're safe even if a worker crashes mid-batch and retries — 
+already-inserted transactions won't be doubled.
+
+---
+
+## Rate Limiting
+
+The banking API allows 50 req/sec. We cap ourselves at 45 for headroom.
+
+Implementation is a simple token bucket in-process. This is fine as long as 
+you're running a single worker process. 
+
+---
+
+
+## Rough DB Schema
+
+```
+transaction_batches
+  batch_id (UNIQUE)  ← dedup key from banking API
+  account_id
+  status             ← processing | completed | failed
+  txn_count
+
+transactions
+  transaction_id (UNIQUE)  ← dedup key from banking API
+  account_id
+  amount             ← DECIMAL(18,4), positive=credit negative=debit
+  running_balance    ← recalculated after each batch
+  transacted_at
+  batch_id           ← which batch inserted this
+```
+
+---
+
+## Running Locally
+
+```bash
+cp .env.example .env
+# fill in DB_*, REDIS_*, BANKING_API_*, WEBHOOK_SECRET
+
+npm install
+node index.js
+```
+
+For production, run the worker as a separate container:
+```bash
+node -e "require('./src/worker')"
+```
